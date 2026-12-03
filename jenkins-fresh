@@ -1,0 +1,257 @@
+#!/bin/bash
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+conf=$here/jenkins-fresh.conf
+state=$here/state.env
+dry_run=0
+window=0
+
+usage() {
+    cat <<'EOF'
+사용법: ./jenkins-fresh [--window] [--dry-run] [--config 파일] <명령>
+
+한 번에  all          check → docker → export-old → install-new → cutover (보통 ./jenkins-fresh --window all 하나면 된다)
+
+개별 명령
+  config       장비 주소·포트·계정 입력(빈 값은 다른 명령도 실행할 때 묻는다)
+  check        두 장비 SSH 접속과 OS 확인
+  docker       새 장비에 Docker 설치
+  export-old   기존 Jenkins에서 잡·플러그인 목록·노드·시스템 설정·빌드 폴더를 읽어 새 장비로 복사(기존은 그대로 돈다)
+  install-new  새 장비에 같은 플러그인으로 Jenkins를 새로 설치하고 잡을 꺼진 채로 넣는다
+  cutover      기존 Jenkins를 멈추고 Watch 작업 공간(기준점)을 옮긴 뒤 새 장비 잡을 켠다
+  status-new   새 장비 상태 보기(재부팅 확인용)
+
+암호(SSH, sudo, 새 관리자, SVN 자격 증명)는 물을 때 직접 입력한다. 출력은 logs/ 에 남는다.
+--window 를 붙이면 새 터미널 창에서 실행하고, 창이 끝날 때까지 기다린 뒤 같은 종료 코드로 끝난다.
+EOF
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --dry-run) dry_run=1; shift ;;
+        --window) window=1; shift ;;
+        --config) conf=$2; shift 2 ;;
+        -h|--help|help) usage; exit 0 ;;
+        -*) echo "알 수 없는 옵션: $1" >&2; usage >&2; exit 2 ;;
+        *) break ;;
+    esac
+done
+[ $# -eq 1 ] || { usage >&2; exit 2; }
+cmd=$1
+
+if [ "$window" = 1 ]; then
+    mkdir -p "$here/logs"
+    rc_file=$here/logs/.window-$$.rc
+    rm -f "$rc_file"
+    args=(--config "$conf")
+    [ "$dry_run" = 1 ] && args+=(--dry-run)
+    inner="$(printf '%q ' "$here/jenkins-fresh" "${args[@]}" "$cmd"); echo \$? > $(printf '%q' "$rc_file"); read -r -p '끝났다. 엔터를 누르면 창이 닫힌다. ' _"
+    mintty -t "jenkins-fresh $cmd" -e bash -c "$inner"
+    echo "새 창에서 실행 중: jenkins-fresh $cmd (암호는 그 창에 입력)"
+    until [ -f "$rc_file" ]; do sleep 2; done
+    rc=$(cat "$rc_file")
+    rm -f "$rc_file"
+    echo "창 종료 코드: $rc, 로그: $(ls -t "$here"/logs/*-"$cmd".log 2>/dev/null | head -n1)"
+    exit "$rc"
+fi
+
+conf_keys=(NEW_HOST NEW_PORT NEW_USER NEW_HTTP_PORT OLD_HOST OLD_PORT OLD_USER STACK_DIR COMPOSE_FILE)
+declare -A conf_label=(
+    [NEW_HOST]="새 장비 IP"
+    [NEW_PORT]="새 장비 SSH 포트"
+    [NEW_USER]="새 장비 계정(sudo 가능)"
+    [NEW_HTTP_PORT]="새 Jenkins 웹 포트"
+    [OLD_HOST]="기존 장비 IP"
+    [OLD_PORT]="기존 장비 SSH 포트"
+    [OLD_USER]="기존 장비 계정(sudo 가능)"
+    [STACK_DIR]="Jenkins 스택 폴더(두 장비 같은 경로)"
+    [COMPOSE_FILE]="기존 Compose 파일(스택 폴더 기준)"
+)
+
+conf_default() {
+    case "$1" in
+        NEW_PORT|OLD_PORT) echo 22 ;;
+        NEW_HTTP_PORT) echo 8080 ;;
+        STACK_DIR) echo /var/lib/jenkins-stack ;;
+        COMPOSE_FILE) echo deploy/compose.production.yaml ;;
+    esac
+}
+
+ask_value() {
+    local key=$1 current value
+    current=${!key:-$(conf_default "$key")}
+    while true; do
+        read -r -p "${conf_label[$key]} [$current]: " value
+        value=${value:-$current}
+        case "$key:$value" in
+            *:) echo "  값이 필요하다." ;;
+            *PORT:*[!0-9]*) echo "  포트는 숫자다." ;;
+            *) printf -v "$key" '%s' "$value"; return ;;
+        esac
+    done
+}
+
+if [ -f "$conf" ]; then
+    . "$conf"
+fi
+to_ask=()
+for k in "${conf_keys[@]}"; do
+    if [ "$cmd" = config ] || [ -z "${!k:-}" ]; then
+        to_ask+=("$k")
+    fi
+done
+if [ ${#to_ask[@]} -gt 0 ]; then
+    if [ ! -t 0 ]; then
+        echo "설정 값이 비었다: ${to_ask[*]}. './jenkins-fresh --window config' 로 입력한다." >&2
+        exit 2
+    fi
+    echo "설정 값을 입력한다. 엔터만 누르면 [ ] 안의 값을 쓴다."
+    for k in "${to_ask[@]}"; do ask_value "$k"; done
+    for k in "${conf_keys[@]}"; do printf '%s=%q\n' "$k" "${!k}"; done > "$conf"
+    echo "저장했다: $conf"
+fi
+if [ "$cmd" = config ]; then
+    for k in "${conf_keys[@]}"; do printf '  %s: %s\n' "${conf_label[$k]}" "${!k}"; done
+    exit 0
+fi
+new_url="http://$NEW_HOST:$NEW_HTTP_PORT/"
+
+ssh_cfg=$(mktemp)
+trap 'rm -f "$ssh_cfg"' EXIT
+{
+    if [ -f "$HOME/.ssh/config" ]; then
+        printf 'Include "%s"\n' "$HOME/.ssh/config"
+    fi
+    printf 'Host jm-new\n  HostName %s\n  Port %s\n  User %s\n  ServerAliveInterval 30\n' "$NEW_HOST" "$NEW_PORT" "$NEW_USER"
+    printf 'Host jm-old\n  HostName %s\n  Port %s\n  User %s\n  ServerAliveInterval 30\n' "$OLD_HOST" "$OLD_PORT" "$OLD_USER"
+} > "$ssh_cfg"
+
+if [ "$dry_run" = 1 ]; then
+    log=/dev/null
+else
+    mkdir -p "$here/logs"
+    log=$here/logs/$(date +%Y%m%d-%H%M%S)-$cmd.log
+fi
+out=
+
+remote() {
+    local host=$1 script=$2 body rc
+    shift 2
+    if [ "$dry_run" = 1 ]; then
+        echo "[dry-run] ssh -t $host sudo bash remote/$script $*"
+        out=/dev/null
+        return 0
+    fi
+    body=$(cat "$here/remote/lib.sh" "$here/remote/$script")
+    local line="sudo bash -c $(printf %q "$body") jenkins-fresh"
+    local a
+    for a; do line+=" $(printf %q "$a")"; done
+    out=$(mktemp)
+    echo "== $host: $script $* ==" | tee -a "$log"
+    set +e
+    ssh -F "$ssh_cfg" -t "$host" "$line" | tee "$out" | tee -a "$log"
+    rc=${PIPESTATUS[0]}
+    set -e
+    return "$rc"
+}
+
+value() {
+    tr -d '\r' < "$out" | sed -n "s/^$1=//p" | tail -n1
+}
+
+copy_to_new() {
+    local file=$1 name=$2
+    if [ "$dry_run" = 1 ]; then
+        echo "[dry-run] scp -3 jm-old:$file jm-new:$name"
+        return 0
+    fi
+    scp -F "$ssh_cfg" -3 "jm-old:$file" "jm-new:$name" 2>&1 | tee -a "$log"
+    echo "COPIED=$name" | tee -a "$log"
+}
+
+do_check() {
+    local h
+    for h in jm-new jm-old; do
+        echo "== $h =="
+        if [ "$dry_run" = 1 ]; then echo "[dry-run] ssh $h (OS·sudo 확인)"; continue; fi
+        ssh -F "$ssh_cfg" "$h" '. /etc/os-release; echo "OS=$PRETTY_NAME"; echo "HOST=$(hostname)"; sudo -n true 2>/dev/null && echo SUDO=no_password || echo SUDO=needs_password; command -v docker >/dev/null && echo "DOCKER=$(docker --version)" || echo DOCKER=none' | tee -a "$log"
+    done
+}
+
+do_export_old() {
+    remote jm-old old-export.sh "$STACK_DIR" "$COMPOSE_FILE"
+    local file='<export-old 결과>' sha=dry-run
+    if [ "$dry_run" = 0 ]; then
+        file=$(value EXPORT_FILE)
+        sha=$(value EXPORT_SHA256)
+        [ -n "$file" ] && [ -n "$sha" ] || { echo "내보내기 결과를 읽지 못했다. $log 를 본다." >&2; exit 1; }
+        printf 'EXPORT_SHA256=%q\n' "$sha" > "$state"
+    fi
+    copy_to_new "$file" jenkins-fresh-export.tar
+}
+
+do_install_new() {
+    local sha=dry-run
+    if [ "$dry_run" = 0 ]; then
+        [ -f "$state" ] || { echo "$state 가 없다. export-old 를 먼저 실행한다." >&2; exit 1; }
+        . "$state"
+        sha=$EXPORT_SHA256
+    fi
+    remote jm-new new-install.sh "$STACK_DIR" "$COMPOSE_FILE" "$NEW_HTTP_PORT" "$new_url" "$sha"
+}
+
+do_cutover() {
+    cat <<EOF
+기존 Jenkins를 멈추고 새 Jenkins($new_url)의 잡을 켠다. 새 Jenkins는 지금 로그인해 미리 볼 수 있다.
+멈추기 전에 기존 Jenkins 화면에서 직접 확인한다:
+  1. Watch 잡 비활성화(Disable this project)
+  2. Verify와 뒤따르는 Publish까지 끝나 실행 중·대기열 0
+  3. Manage Jenkins → Prepare for Shutdown, 실행 중·대기열 0 다시 확인
+EOF
+    if [ "$dry_run" = 0 ]; then
+        local ans
+        read -r -p "셋 다 확인했으면 stop 을 입력한다: " ans
+        [ "$ans" = stop ] || { echo "멈추지 않았다."; exit 1; }
+    fi
+    remote jm-old old-stop.sh "$STACK_DIR" "$COMPOSE_FILE"
+    remote jm-old old-workspace.sh "$STACK_DIR"
+    local file sha=none
+    if [ "$dry_run" = 0 ]; then
+        file=$(value WORKSPACE_FILE)
+        if [ -n "$file" ]; then
+            sha=$(value WORKSPACE_SHA256)
+            copy_to_new "$file" jenkins-fresh-workspace.tar
+        fi
+    else
+        copy_to_new "<old-workspace 결과>" jenkins-fresh-workspace.tar
+    fi
+    remote jm-new new-cutover.sh "$STACK_DIR" "$COMPOSE_FILE" "$sha"
+    cat <<EOF
+남은 확인(새 Jenkins 화면 $new_url 에서 직접):
+  1. 새 관리자 계정으로 로그인. 빌드 번호는 1부터 시작하고, 이전 기록은 기존 장비에 남아 있다
+  2. 위 MANUAL_CREDENTIAL·SKIPPED_SECRET·SECRET_ENV 가 있었다면 그 값을 화면이나 .env 에서 다시 넣는다
+  3. Dashboard 수동 실행 성공(SVN 자격 증명 확인)
+  4. Watch 첫 실행 콘솔에 "기준점 생성"이 아니라 위 CURSOR 이후 리비전을 읽었다고 나오는지
+  5. 새 장비 재부팅 뒤 ./jenkins-fresh status-new
+되돌리기: 새 Jenkins 잡을 끄고, 기존 장비에서 sudo docker start <컨테이너>.
+EOF
+}
+
+case "$cmd" in
+    check) do_check ;;
+    docker) remote jm-new docker-install.sh ;;
+    export-old) do_export_old ;;
+    install-new) do_install_new ;;
+    cutover) do_cutover ;;
+    status-new) remote jm-new new-status.sh "$STACK_DIR" "$COMPOSE_FILE" ;;
+    all)
+        do_check
+        remote jm-new docker-install.sh
+        do_export_old
+        do_install_new
+        do_cutover
+        ;;
+    *) echo "알 수 없는 명령: $cmd" >&2; usage >&2; exit 2 ;;
+esac
+echo "로그: $log"
