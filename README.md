@@ -18,6 +18,8 @@ Docker Compose로 돌고 있는 Jenkins(Rocky Linux 9)를 새 Rocky 9 장비에 
 
 기존 Jenkins는 `cutover`의 `stop` 확인 전까지 그대로 돈다. 그 전에 실패하면 기존 장비는 바뀌지 않는다.
 
+에이전트(Claude 등)에게 "Jenkins 설치해 줘"라고 하면 이 명령을 `--window`로 실행하고, 사용자는 뜬 창에 입력만 한다. 데이터를 통째로 옮기는 jenkins-move와 구분하려면 "통째로 옮겨 줘"라고 한다.
+
 ## 옮기는 것과 새로 만드는 것
 
 | 항목 | 처리 |
