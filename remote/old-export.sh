@@ -55,6 +55,11 @@ for name, s in svcs.items():
             binds.add(v["source"])
             if v.get("target") == "/var/jenkins_home":
                 info["HOME_PATH"] = v["source"]
+agent = info.get("AGENT_SERVICE")
+if not agent:
+    sys.exit("ERROR: 에이전트 서비스(SECRET 환경 변수가 있는 서비스)를 찾지 못했다.")
+if not any(name == agent for name, _ in contexts):
+    sys.exit("ERROR: 에이전트 서비스 %s 에 build 항목이 없다. 이 도구는 기존 빌드 폴더(Dockerfile)로 새 장비에서 다시 빌드한다. Compose에 build.context 를 적거나, 빌드 폴더 위치를 확인한 뒤 다시 실행한다." % agent)
 c = svcs[ctrl]
 c["build"] = {"context": "./build/" + ctrl, "args": {"JENKINS_IMAGE": c["image"]}}
 c["image"] = "jenkins-fresh/controller:local"

@@ -10,13 +10,26 @@ command -v python3 >/dev/null || fail "python3 가 없다."
 file=$(user_home)/jenkins-fresh-export.tar
 check_sha "$file" "$want_sha"
 
-meta=$stack/.jenkins-fresh
-install -d -m 700 "$stack" "$meta"
-tar -C "$meta" -xf "$file"
-. "$meta/info.env"
-[ -n "${AGENT_SERVICE:-}" ] || fail "기존 구성에서 에이전트 서비스(SECRET 환경 변수가 있는 서비스)를 찾지 못했다."
+staging=$(mktemp -d)
+tar -C "$staging" -xf "$file"
+. "$staging/info.env"
+[ -n "${AGENT_SERVICE:-}" ] && [ -d "$staging/build/$AGENT_SERVICE" ] || fail "내보낸 묶음에 에이전트 빌드 폴더가 없다. export-old 를 다시 실행한다."
 
+meta=$stack/.jenkins-fresh
 compose=$stack/$compose_rel
+setup=
+done_ok=0
+on_exit() {
+    if [ -n "$setup" ]; then rm -f "$setup"; fi
+    [ "$done_ok" = 1 ] && return
+    echo "설치가 중간에 멈췄다. 다시 하려면 새 장비에서 지운 뒤 install-new 를 다시 실행한다:" >&2
+    echo "  sudo docker compose -f $compose down; sudo rm -rf $stack" >&2
+}
+trap on_exit EXIT
+install -d -m 700 "$stack"
+mv "$staging" "$meta"
+chmod 700 "$meta"
+
 deploy=$(dirname "$compose")
 install -d "$deploy"
 cp "$meta/compose.json" "$compose"
@@ -148,9 +161,8 @@ for _ in $(seq 1 300); do
     sleep 2
 done
 if [ ! -f "$report" ]; then
-    rm -f "$setup"
     docker compose -f "$compose" logs --tail 40 "$CONTROLLER_SERVICE" >&2 || true
-    fail "Jenkins 초기 설정이 600초 안에 끝나지 않았다. 입력 파일은 지웠다."
+    fail "Jenkins 초기 설정이 600초 안에 끝나지 않았다."
 fi
 cat "$report"
 grep -q '^FAILED_PLUGINS=$' "$report" || fail "불러오지 못한 플러그인이 있다(위 FAILED_PLUGINS)."
@@ -164,4 +176,5 @@ docker compose -f "$compose" $flags up -d
 jenkins_status "$PROJECT"
 wait_agent_connected "$(docker compose -f "$compose" $flags ps -q "$AGENT_SERVICE")" "$since"
 echo "NEW_URL=$new_url"
+done_ok=1
 echo "STATUS=installed_jobs_disabled"
